@@ -4,6 +4,8 @@
 - `VERSIONS.md` is new: it says which released version each folder is the source of, and which commit holds earlier versions of Native.
 - Launcher 1.2.4 (was 1.0.8): several game windows at once, more window sizes, skill bars and settings that follow the
   account between computers (needs a sign-up site with settings sync; `tools/make-launcher.sh --login`).
+- GodsWar Native 0.8.27: the lists of models the program may read by itself are made new for client 1.5.47 (16,380 models compared, three
+  more stay with Microsoft's loader: `host/fastx_ok.h`, `tools/fastx_slow.txt`). Nothing else has changed since 0.8.26.
 - GodsWar Native 0.8.26: a sound effect is heard every time it is played. Before, each one was heard only once after the start of the game
   (`host/dsound.c`).
 - GodsWar Native 0.8.24: game files from client 1.5.43 on hide a newcomer until its own clothes are on and spread a crowd themselves. Native
