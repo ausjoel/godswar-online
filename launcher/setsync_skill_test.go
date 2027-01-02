@@ -22,10 +22,13 @@ func TestSkillBarRepair(t *testing.T) {
 		{strings.Replace(real, `skill9="3062"`, `skill9="401"`, 1), strings.Replace(real, `skill9="3062"`, `skill9="-1"`, 1), 1},
 		{strings.Replace(real, `rskill="0"`, `rskill="99999"`, 1), strings.Replace(real, `rskill="0"`, `rskill="-1"`, 1), 1},
 		{strings.Replace(real, `item1="-1"`, `item1="999999"`, 1), strings.Replace(real, `item1="-1"`, `item1="999999"`, 1), 0},
+		{strings.Replace(real, `skill9="3062" item9="-1"`, `skill9="401" item9="12324"`, 1), strings.Replace(real, `skill9="3062"`, `skill9="-1"`, 1), 2},
+		{strings.Replace(real, `rskill="0" ritem="-1"`, `rskill="99999" ritem="12334"`, 1), strings.Replace(real, `rskill="0"`, `rskill="-1"`, 1), 2},
+		{`<playerDB15 item1="5" skill1="401" item11="6" skill11="0" ritem="-1" />`, `<playerDB15 item1="-1" skill1="-1" item11="6" skill11="0" ritem="-1" />`, 2},
 		{`<playerDB15 skill21="5963" ritem="7" />`, `<playerDB15 skill21="5963" ritem="7" />`, 0},
 		{`<playerDB15 skill3="-1" skill4="5964"/>`, `<playerDB15 skill3="-1" skill4="-1" ritem="-1" />`, 2},
 	} {
-		got, n := skillBarRepair([]byte(c.in), skillInList)
+		got, n := skillBarRepair([]byte(c.in), barKnown{skill: skillInList})
 		if string(got) != c.want || n != c.n {
 			t.Errorf("case %d: got %q (%d), want %q (%d)", i, got, n, c.want, c.n)
 		}
@@ -101,11 +104,11 @@ func TestSkillIDsOfTheInstalledClient(t *testing.T) {
 		{"1.5.45, elixir", utf16File(old), 4912, false},
 		{"1.5.45, original skill", utf16File(old), 4856, true},
 		{"1.5.47, elixir", utf16File(now), 4912, true},
-		{"a later client's new skill", utf16File(now + "[880]\r\nName=x\r\n"), 880, true},
+		{"a later client's new skill", utf16File(now + "[890]\r\nName=x\r\n"), 890, true},
 		{"big endian", swapped, 4912, false},
 		{"number in a name is no section", utf16File(now), 7777, false},
 		{"no file: built-in list", nil, 4912, true},
-		{"no file: unknown id", nil, 880, false},
+		{"no file: unknown id", nil, 890, false},
 		{"cut off early: built-in list", utf16File(old)[:4000], 4912, true},
 		{"cut inside a letter: built-in list", utf16File(old)[:len(utf16File(old))-1], 4912, true},
 		{"empty: built-in list", []byte{}, 4912, true},
@@ -150,6 +153,43 @@ func TestSkillRepairWithSyncOff(t *testing.T) {
 		run()
 		if b, _ := os.ReadFile(s.filePath("Skill.xml")); !strings.Contains(string(b), `skill1="-1"`) {
 			t.Errorf("%s: not repaired:\n%s", name, b)
+		}
+	}
+}
+
+// An item number the installed client does not know goes, also beside a skill it knows; a broken item list judges nothing.
+func TestItemsOfTheInstalledClient(t *testing.T) {
+	list := func(skip int) string {
+		var b bytes.Buffer
+		b.WriteString("<ItemBaseAttribute>\r\n")
+		for v := 10000; v < 13000; v++ {
+			if v != skip {
+				fmt.Fprintf(&b, "<Drug ID=\"%d\" Type=\"x\" />\r\n", v)
+			}
+		}
+		return b.String() + "</ItemBaseAttribute>\r\n"
+	}
+	bar := "<SkillConfig>\r\n    <playerDB15 skill1=\"4912\" item1=\"12324\" rskill=\"4912\" ritem=\"12324\" />\r\n</SkillConfig>\r\n"
+	gone := strings.NewReplacer(`item1="12324"`, `item1="-1"`, `ritem="12324"`, `ritem="-1"`).Replace(bar)
+	for name, c := range map[string]struct{ items, want string }{
+		"known":     {list(0), bar},
+		"unknown":   {list(12324), gone},
+		"cut off":   {list(12324)[:60000], bar},
+		"too short": {"<ItemBaseAttribute>\r\n<Drug ID=\"1\" />\r\n</ItemBaseAttribute>", bar},
+		"no file":   {"", bar},
+	} {
+		dir := t.TempDir()
+		s := NewSyncer(dir, dir, nil)
+		sys := filepath.Join(dir, "Localization", "en_us", "Settings", "Sys")
+		os.MkdirAll(sys, 0o755)
+		os.MkdirAll(filepath.Dir(s.filePath("Skill.xml")), 0o755)
+		if c.items != "" {
+			os.WriteFile(filepath.Join(sys, "ItemBaseAttribute.xml"), []byte(c.items), 0o644)
+		}
+		os.WriteFile(s.filePath("Skill.xml"), []byte(bar), 0o644)
+		s.RepairSkillFile()
+		if b, _ := os.ReadFile(s.filePath("Skill.xml")); string(b) != c.want {
+			t.Errorf("%s:\n%s", name, b)
 		}
 	}
 }

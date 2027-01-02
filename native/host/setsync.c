@@ -299,7 +299,7 @@ static int put_element(const char *file, const char *root, const char *text, siz
 // decides, also after an update or a way back. The list below only when that file cannot be used; tools/skill_ids.py --check
 // keeps it and the other two equal to the newest Magic.ini.
 static const int SKILL_RANGES[][2] = {
-  {0,104}, {250,364}, {500,609}, {750,874}, {2000,2095}, {2100,2194}, {2200,2289}, {2300,2372}, {2400,2471},
+  {0,104}, {250,364}, {500,609}, {750,874}, {880,884}, {2000,2095}, {2100,2194}, {2200,2289}, {2300,2372}, {2400,2471},
   {2500,2571}, {2600,2671}, {2700,2771}, {2780,2783}, {2800,2886}, {2900,2998}, {3000,3005}, {3025,3039},
   {3050,3050}, {3060,3065}, {3100,3112}, {3120,3132}, {4500,4502}, {4510,4511}, {4520,4521}, {4530,4531},
   {4600,4603}, {4610,4617}, {4620,4633}, {4640,4646}, {4650,4650}, {4660,4660}, {4670,4670}, {4680,4680},
@@ -331,9 +331,32 @@ static int skill_known(long v) {
   for (size_t i = 0; i < sizeof SKILL_RANGES / sizeof SKILL_RANGES[0]; i++) if (v >= SKILL_RANGES[i][0] && v <= SKILL_RANGES[i][1]) return 1;
   return 0;
 }
-// one element text [e, e + n) -> appended to b, repaired; returns the number of changes
+#define ITEM_FILE_MIN 2000   // fewer numbers, or no closing tag: a cut or broken item list (client 1.5.45 has 4,000)
+// item numbers of an ItemBaseAttribute.xml -> a bit map, NULL = not usable (then no item is judged by its number)
+static u8 *item_list(const char *x, size_t n) {
+  static const char end[] = "</ItemBaseAttribute>"; size_t m = n; while (m && isspace((u8)x[m - 1])) m--;
+  if (m < sizeof end - 1 || memcmp(x + m - (sizeof end - 1), end, sizeof end - 1)) return NULL;
+  u8 *b = calloc(1, SKILL_ID_MAX / 8 + 1); int cnt = 0;
+  for (const char *p = x; (p = strstr(p, "ID=\"")); p += 4) { if (p == x || !isspace((u8)p[-1])) continue;
+    char *q; long v = strtol(p + 4, &q, 10); if (q == p + 4 || *q != '"' || v < 0 || v >= SKILL_ID_MAX || (b[v >> 3] >> (v & 7) & 1)) continue; b[v >> 3] |= (u8)(1 << (v & 7)); cnt++; }
+  if (cnt < ITEM_FILE_MIN) { free(b); return NULL; } return b;
+}
+static u8 *item_ids;   // of the installed client, like skill_ids; NULL = not usable
+static int item_known(long v) { return !item_ids || (v >= 0 && v < SKILL_ID_MAX && (item_ids[v >> 3] >> (v & 7) & 1)); }
+// O103 (Native 0.8.30): the items of b's slots: those of emptied skills (gone[slot], gone[1000] = the right-hand slot) and numbers the client does not know go to -1,
+// for an unknown item number ends the game at sign-in even beside an empty skill (GodsWar.exe+0x2ebf84)
+static int item_slots_repair(Buf *b, const u8 *gone) {
+  Buf o = {0}; int ch = 0; size_t i = 0;
+  while (i < b->n) { const char *p = b->p + i; int r = !strncmp(p, " ritem=\"", 8); char *q = (char *)p + 5; long slot = 1000;
+    if (!r) { if (strncmp(p, " item", 5) || !isdigit((u8)p[5])) { bput(&o, p, 1); i++; continue; } slot = strtol(p + 5, &q, 10); if (slot > 999 || q[0] != '=' || q[1] != '"') { bput(&o, p, 1); i++; continue; } q += 2; } else q = (char *)p + 8;
+    char *z; long v = strtol(q, &z, 10); int num = z != q && *z == '"' && z - q < 11;
+    if (num && v != -1 && (gone[slot] || !item_known(v))) { bput(&o, p, (size_t)(q - p)); bput(&o, "-1", 2); ch++; } else bput(&o, p, (size_t)((num ? z : q) - p));
+    i += (size_t)((num ? z : q) - p); }
+  free(b->p); *b = o; return ch;
+}
+// one element text [e, e + n) -> put into the empty b, repaired; returns the number of changes
 int skill_bar_repair(const char *e, size_t n, Buf *b) {
-  int ch = 0, has_ritem = 0; size_t i = 0;
+  int ch = 0, has_ritem = 0; size_t i = 0; u8 gone[1001] = {0};
   while (i < n) {
     const char *p = e + i; size_t k = 0;
     if (*p == ' ' && (i + 7 < n) && (!strncmp(p + 1, "skill", 5) || !strncmp(p + 1, "rskill", 6))) {
@@ -345,7 +368,7 @@ int skill_bar_repair(const char *e, size_t n, Buf *b) {
         for (size_t j = 0; numeric && j < vl; j++) if (!(isdigit((u8)p[v0 + j]) || (j == 0 && p[v0] == '-' && vl > 1))) numeric = 0;
         if (numeric && i + v1 < n) {
           memcpy(num, p + v0, vl); num[vl] = 0; long v = strtol(num, NULL, 10);
-          if (v != -1 && !skill_known(v)) { bput(b, p, v0); bput(b, "-1", 2); i += v1; ch++; continue; }
+          if (v != -1 && !skill_known(v)) { gone[p[1] == 'r' ? 1000 : strtol(p + 6, NULL, 10)] = 1; bput(b, p, v0); bput(b, "-1", 2); i += v1; ch++; continue; }
         }
       }
       bput(b, p, k); i += k; continue;
@@ -357,20 +380,22 @@ int skill_bar_repair(const char *e, size_t n, Buf *b) {
     }
     bput(b, p, 1); i++;
   }
-  return ch;
+  return ch + item_slots_repair(b, gone);
 }
 static void skill_file_repair(void) {
   char *rp = map_path(rel_of("Skill.xml"), 0); size_t n = 0; char *x = slurp(rp, &n); free(rp);
   if (!x || !n) { free(x); return; }
   rp = map_path("Localization/en_us/Settings/Sys/Magic.ini", 0); size_t mn = 0; char *mx = slurp(rp, &mn); free(rp);
   skill_ids = mx ? magic_ids(mx, mn) : NULL; free(mx); if (!skill_ids) gw_log("SYNC: no usable Magic.ini, skill ids from the built-in list");
+  rp = map_path("Localization/en_us/Settings/Sys/ItemBaseAttribute.xml", 0); size_t in = 0; char *ix = slurp(rp, &in); free(rp);
+  item_ids = ix ? item_list(ix, in) : NULL; free(ix); if (!item_ids) gw_log("SYNC: no usable item list, items of the skill bar are not judged by number");
   El el[64]; int ne = elements(x, el, 64), ch = 0; Buf b = {0}; size_t last = 0;
   for (int i = 0; i < ne; i++) {
     Buf t = {0}; int k = skill_bar_repair(x + el[i].a, el[i].b - el[i].a, &t);
     if (k) { bput(&b, x + last, el[i].a - last); bput(&b, t.p, t.n); last = el[i].b; ch += k; }
     free(t.p);
   }
-  free(skill_ids); skill_ids = NULL;
+  free(skill_ids); skill_ids = NULL; free(item_ids); item_ids = NULL;
   if (!ch) { free(x); free(b.p); return; }
   bput(&b, x + last, n - last);
   char bk[1300]; snprintf(bk, sizeof bk, "%s/settings-sync-backup", g_run_dir); mkdir(bk, 0755);

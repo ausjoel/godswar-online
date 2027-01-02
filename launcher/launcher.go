@@ -29,7 +29,7 @@ import (
 // pull no longer stops the session's uploads (the character list is fetched first); changes kept by the pull go up
 // straight away; a pull answer later than the login hold is not merged; requests carry a User-Agent.
 // 1.2.3 (23 Dec 2026): settings sync also carries the Game window's switches (Game.ini, the admin jo11); setsync_options.go.
-const Version = "1.2.5"
+const Version = "1.2.7"
 
 // PublicKey is the raw Ed25519 public key (same trust root as gwupdate).
 // Both are set at build time: go build -ldflags "-X main.PublicKey=... -X main.DefaultManifestURL=..." (see build.sh).

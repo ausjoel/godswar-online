@@ -7,6 +7,9 @@ package main
 // From 1.2.5 the ids are those of the Magic.ini in the play folder, read at every repair: the client that is installed now
 // decides, also after an update or a way back. The list below is only used when that file cannot be read;
 // native/exe-port/tools/skill_ids.py --check keeps it and the other two equal to the newest Magic.ini.
+// From 1.2.7 (O103) the ITEM of a slot is judged as well: an item number the client does not know ends the game at sign-in
+// even beside an emptied skill (GodsWar.exe+0x2ebf84, client 1.5.45, 1 Jan 2027). An emptied skill takes its item with it,
+// and an itemN / ritem that is not in the client's ItemBaseAttribute.xml goes too (file not usable: only the first rule).
 
 import (
 	"bytes"
@@ -15,11 +18,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
 var skillRanges = [][2]int{
-	{0, 104}, {250, 364}, {500, 609}, {750, 874}, {2000, 2095}, {2100, 2194}, {2200, 2289}, {2300, 2372}, {2400, 2471},
+	{0, 104}, {250, 364}, {500, 609}, {750, 874}, {880, 884}, {2000, 2095}, {2100, 2194}, {2200, 2289}, {2300, 2372}, {2400, 2471},
 	{2500, 2571}, {2600, 2671}, {2700, 2771}, {2780, 2783}, {2800, 2886}, {2900, 2998}, {3000, 3005}, {3025, 3039},
 	{3050, 3050}, {3060, 3065}, {3100, 3112}, {3120, 3132}, {4500, 4502}, {4510, 4511}, {4520, 4521}, {4530, 4531},
 	{4600, 4603}, {4610, 4617}, {4620, 4633}, {4640, 4646}, {4650, 4650}, {4660, 4660}, {4670, 4670}, {4680, 4680},
@@ -29,6 +33,10 @@ var skillRanges = [][2]int{
 }
 
 var skillSlotRE = regexp.MustCompile(` (skill[0-9]{1,3}|rskill)="(-?[0-9]{1,9})"`)
+var itemSlotRE = regexp.MustCompile(` (item[0-9]{1,3}|ritem)="(-?[0-9]{1,9})"`)
+
+// barKnown: what the installed client knows; item nil = its item list is not usable, no item is judged by number.
+type barKnown struct{ skill, item func(int) bool }
 
 // skillFileMin: a Magic.ini with fewer sections (or without [0]) is a broken or half-written file, not a client's.
 // The smallest client this launcher ever served has 1,688.
@@ -67,6 +75,39 @@ func magicIDs(raw []byte) map[int]bool {
 	return ids
 }
 
+// itemFileMin: an item list with fewer numbers, or without its closing tag, is broken or cut off (client 1.5.45 has 4,000).
+const itemFileMin = 2000
+
+var itemIDRE = regexp.MustCompile(`\sID="([0-9]{1,9})"`)
+
+// itemIDs: the item numbers of an ItemBaseAttribute.xml; nil = not usable.
+func itemIDs(raw []byte) map[int]bool {
+	if !bytes.HasSuffix(bytes.TrimRight(raw, " \t\r\n"), []byte("</ItemBaseAttribute>")) {
+		return nil
+	}
+	ids := map[int]bool{}
+	for _, m := range itemIDRE.FindAllSubmatch(raw, -1) {
+		v, _ := strconv.Atoi(string(m[1]))
+		ids[v] = true
+	}
+	if len(ids) < itemFileMin {
+		return nil
+	}
+	return ids
+}
+
+// barKnown: skills and items of the client in the play folder, read now.
+func (s *Syncer) barKnown() barKnown {
+	k := barKnown{skill: s.skillKnown()}
+	raw, err := os.ReadFile(filepath.Join(s.Dir, "Localization", "en_us", "Settings", "Sys", "ItemBaseAttribute.xml"))
+	if err == nil {
+		if ids := itemIDs(raw); ids != nil {
+			k.item = func(v int) bool { return ids[v] }
+		}
+	}
+	return k
+}
+
 // skillKnown: the ids the client in the play folder knows, read now; the built-in list when its Magic.ini is not usable.
 func (s *Syncer) skillKnown() func(int) bool {
 	raw, err := os.ReadFile(filepath.Join(s.Dir, "Localization", "en_us", "Settings", "Sys", "Magic.ini"))
@@ -88,13 +129,24 @@ func skillInList(v int) bool {
 }
 
 // skillBarRepair: one <playerDBn .../> element -> the same bytes when the client can read it, else a repaired copy
-// (ritem="-1" added, unknown skill ids emptied to -1), and the number of changes.
-func skillBarRepair(elem []byte, known func(int) bool) ([]byte, int) {
-	n := 0
+// (ritem="-1" added, unknown skill ids emptied to -1 together with the slot's item, unknown items emptied), and the
+// number of changes.
+func skillBarRepair(elem []byte, known barKnown) ([]byte, int) {
+	n, gone := 0, map[string]bool{}
 	out := skillSlotRE.ReplaceAllFunc(elem, func(m []byte) []byte {
 		sm := skillSlotRE.FindSubmatch(m)
 		v, err := strconv.Atoi(string(sm[2]))
-		if err != nil || v == -1 || known(v) {
+		if err != nil || v == -1 || known.skill(v) {
+			return m
+		}
+		n++
+		gone[strings.Replace(string(sm[1]), "skill", "item", 1)] = true
+		return []byte(fmt.Sprintf(` %s="-1"`, sm[1]))
+	})
+	out = itemSlotRE.ReplaceAllFunc(out, func(m []byte) []byte {
+		sm := itemSlotRE.FindSubmatch(m)
+		v, err := strconv.Atoi(string(sm[2]))
+		if err != nil || v == -1 || !gone[string(sm[1])] && (known.item == nil || known.item(v)) {
 			return m
 		}
 		n++
@@ -119,7 +171,7 @@ func (s *Syncer) RepairSkillFile() int {
 		return 0
 	}
 	var b bytes.Buffer
-	last, n, known := 0, 0, s.skillKnown()
+	last, n, known := 0, 0, s.barKnown()
 	for _, e := range syncElements(x) {
 		fixed, k := skillBarRepair(x[e.a:e.b], known)
 		if k == 0 {
